@@ -27,12 +27,16 @@
  *    OUT2 for ctrl_B, c = 0. Kind OUT.
  *  - out1 / out2 (scope selector 23 / 24, only in this App: the integer of the DAC of OUT1 / OUT2, whatever is routed
  *    there): the full scale and the offset of that DAC (c = -be_chX_dc_offs), the volts at the connector. Kind OUT.
- *  - Everything else (error, Xo .. F3o and signal_i traces, PID inputs and set points (also a PID input in1 / in2 /
- *    in1-in2, as lock_in+pid), Ramp A / B, PID A / B out, aux_A / aux_B, the references cos_ref, sin_ref, cos_1f ..
- *    cos_3f routed or not, "0"): the NOMINAL factory conversion, 8192 counts = 1 V, c = 0, the same on every board.
- *    Kind NOM.
+ *  - Everything else (error, Xo .. F3o and signal_i traces, PID inputs and set points, Ramp A / B, PID A / B out,
+ *    aux_A / aux_B, the references cos_ref, sin_ref, cos_1f .. cos_3f routed or not, "0"): the NOMINAL factory
+ *    conversion, 8192 counts = 1 V, c = 0, the same on every board. Kind NOM.
  *    Consequence: ctrl = ramp + PID out holds in counts, not exactly in volts (ctrl with the DAC full scale and offset,
  *    ramp and PID out with 1 V / 8192): V(ctrl) = (V(ramp) + V(pid out)) * fs_DAC / 1 V + c * fs_DAC / 8192.
+ *  - PID inputs fed directly by in1 / in2 / in1-in2 (lock_pidA_sw / lock_pidB_sw 9 / 10 / 8): nominal for now, as
+ *    lock_in+pid (lock_in+pid_plus gives them the input calibration). PENDING DECISION of the user: ONE-LINE SWITCH
+ *    RP_SIG_PID_IN_CALIB below (0 nominal, 1 input calibration with the ADC offset, as plus); the page has the same
+ *    switch (calib_pid_in_calib of [CALIB DISPLAY]): change both (test/calib_display_sim.js checks that they agree).
+ *    (v2.3.33, 2nd commit; the same switch as lock_in+pid_harmonic2 2.4.16.)
  *
  * History (lock_in+pid 2.2.17): build 34 gave the DAC scale to the whole output chain (and the DAC offset to the ramp of a routed ctrl), the
  * references routed the DAC scale, and the internal signals (error, Xo .., signal_i, references not routed) the mean
@@ -46,6 +50,12 @@
 
 #include <stdint.h>
 #include "calib.h"
+
+/* ONE-LINE SWITCH (pending decision of the user): PID inputs in1 / in2 / in1-in2 with the input calibration (1) or
+ * nominal (0, current rule). The page: calib_pid_in_calib of [CALIB DISPLAY] (index.html), the same value. */
+#ifndef RP_SIG_PID_IN_CALIB
+#define RP_SIG_PID_IN_CALIB 0
+#endif
 
 /* signals (not FPGA codes: the selectors map their codes to these) */
 enum {
@@ -95,19 +105,21 @@ static inline int rp_sig_of_osc_sw(int sw)
     return RP_SIG_INT;
 }
 
-/* PID input selector (lock_pidA_sw / lock_pidB_sw) -> signal. The PID inputs are nominal (rule of the top), also in1,
- * in2 and in1-in2 (8, 9, 10): mapped to RP_SIG_INT, as lock_in+pid (whose table has no entry for its in1 / in2 /
- * in1-in2 22 .. 24) */
+/* PID input selector (lock_pidA_sw / lock_pidB_sw) -> signal. The PID inputs are nominal (rule of the top); in1, in2
+ * and in1-in2 (9, 10, 8) by the switch RP_SIG_PID_IN_CALIB (0: nominal, as lock_in+pid) */
 static inline int rp_sig_of_pid_sw(int sw)
 {
     switch(sw) {
     case 7:  return RP_SIG_RAMP_A;
+    case 8:  return RP_SIG_PID_IN_CALIB ? RP_SIG_IN1_IN2 : RP_SIG_INT;
+    case 9:  return RP_SIG_PID_IN_CALIB ? RP_SIG_IN1 : RP_SIG_INT;
+    case 10: return RP_SIG_PID_IN_CALIB ? RP_SIG_IN2 : RP_SIG_INT;
     case 11: return RP_SIG_AUX_A;
     case 12: return RP_SIG_AUX_B;
     case 13: return RP_SIG_COS_REF;
     case 14: return RP_SIG_SIN_REF;
     case 15: return RP_SIG_ZERO;
-    default: return RP_SIG_INT;   /* 0 error, 1..5 Xo .. F3o, 6 signal_i, 8 in1-in2, 9 in1, 10 in2 */
+    default: return RP_SIG_INT;   /* 0 error, 1..5 Xo .. F3o, 6 signal_i */
     }
 }
 
@@ -177,7 +189,7 @@ static inline double rp_sig_in_common_fs(const rp_calib_params_t *c, const rp_si
 static inline int rp_sig_scale(const rp_calib_params_t *c, const rp_sig_sel_t *s, int sig, double *fs_v, int32_t *offs)
 {
     int d, lockin = 0;
-    if(sig == RP_SIG_PIDA_IN) sig = rp_sig_of_pid_sw(s->pidA_sw);   /* (all nominal: kept for clarity) */
+    if(sig == RP_SIG_PIDA_IN) sig = rp_sig_of_pid_sw(s->pidA_sw);   /* (all nominal unless RP_SIG_PID_IN_CALIB) */
     if(sig == RP_SIG_PIDB_IN) sig = rp_sig_of_pid_sw(s->pidB_sw);
     if(sig == RP_SIG_LOCKIN) { sig = rp_sig_of_signal_sw(s->signal_sw); lockin = 1; }
 

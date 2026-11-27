@@ -4,8 +4,10 @@
  *
  *   gcc -Wall -Werror -Isrc -o /tmp/sig_scale_dump test/sig_scale_dump.c src/calib.c -lm && /tmp/sig_scale_dump
  *
- * One line per case: "set osc_sw gain1 gain2 att1 att2 out1_sw out2_sw pidA_sw pidB_sw  fs offs kind  signal_sw";
- * osc_sw 0..24 = scope selector (23 / 24 out1 / out2), 25 = the lock-in displays (RP_SIG_LOCKIN), 26 = in1-in2; set 0 = Gen1 RP2
+ * One line per case: "set osc_sw gain1 gain2 att1 att2 out1_sw out2_sw pidA_sw pidB_sw  fs offs kind  signal_sw
+ * pid_in_calib"; osc_sw 0..24 = scope selector (23 / 24 out1 / out2), 25 = the lock-in displays (RP_SIG_LOCKIN), 26 =
+ * in1-in2; pid_in_calib = RP_SIG_PID_IN_CALIB (v2.3.33 2nd commit; the sim also builds this with -DRP_SIG_PID_IN_CALIB=1,
+ * the other position of the switch); set 0 = Gen1 RP2
  * (format 1), set 1 = Gen2 Pro v2.0 (format 6), the values of test/calib_test.c. The cases are a fixed pseudo-random
  * walk (same in the sim, which only reads this output). kind: 0 input, 1 mean input, 2 DAC (ctrl_A / ctrl_B, out1 /
  * out2), 3 nominal (everything else, build 35 of lock_in+pid).
@@ -55,8 +57,8 @@ int main(void)
             if(i % 4 == 0) { s.gain2 = s.gain1; s.att2 = s.att1; }   /* same settings more often */
             sig = (osc == 25) ? RP_SIG_LOCKIN : (osc == 26) ? RP_SIG_IN1_IN2 : rp_sig_of_osc_sw(osc);
             k = rp_sig_scale(&c, &s, sig, &fs, &offs);
-            printf("%d %d %d %d %d %d %d %d %d %d %.7f %d %d %d\n", set, osc, s.gain1, s.gain2, s.att1, s.att2,
-                   s.out1_sw, s.out2_sw, s.pidA_sw, s.pidB_sw, fs, (int)offs, k, s.signal_sw);
+            printf("%d %d %d %d %d %d %d %d %d %d %.7f %d %d %d %d\n", set, osc, s.gain1, s.gain2, s.att1, s.att2,
+                   s.out1_sw, s.out2_sw, s.pidA_sw, s.pidB_sw, fs, (int)offs, k, s.signal_sw, RP_SIG_PID_IN_CALIB);
         }
     }
     return 0;
