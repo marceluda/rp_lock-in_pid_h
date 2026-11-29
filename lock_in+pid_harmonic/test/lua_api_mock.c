@@ -17,7 +17,12 @@ static rp_app_params_t P[NP + 1] = {
     { "lock_X",        0.1f, 0, 1, -1e9, 1e9 },
     { NULL, 0, -1, -1, 0, 0 }
 };
-static int set_calls = 0, last_len = -1;
+static int set_calls = 0, last_len = -1, get_calls = 0, init_calls = 0;
+
+/* v2.3.34 (2nd build): the 3 symbols the rp_module needs (test/rp_module_mock.c loads the App as bazaar?start) */
+int rp_app_init(void) { init_calls++; return 0; }
+int rp_app_exit(void) { return 0; }
+const char *rp_app_desc(void) { return "lua_api_mock"; }
 
 int rp_set_params(rp_app_params_t *p, int len)
 {
@@ -41,6 +46,7 @@ int rp_get_params(rp_app_params_t **p)
 {
     int i;
     rp_app_params_t *c = malloc((NP + 1) * sizeof(*c));
+    get_calls++;
     for(i = 0; i < NP; i++) {
         c[i] = P[i];
         c[i].name = strdup(P[i].name);
@@ -53,6 +59,8 @@ int rp_get_params(rp_app_params_t **p)
 /* test helpers */
 int mock_set_calls(void) { return set_calls; }
 int mock_last_len(void) { return last_len; }
+int mock_get_calls(void) { return get_calls; }    /* every rp_lua_data() reads the params once: calls of it */
+int mock_init_calls(void) { return init_calls; }
 float mock_value(const char *name)
 {
     int j;

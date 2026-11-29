@@ -79,6 +79,36 @@ Every `POST /data` (the params sent by the page, its probe of the loaded App, `s
 the Lua endpoint of `lock_in+pid_harmonic` 3.0.0 (`rp_lock-in_pid_h_JS`, devJS) **without** its websocket transport.
 GET /data (polling) does not leak and is unchanged; the App keeps running when the tab is closed, as in 2.3.x.
 
+**2nd build (2.3.34-78, 2026-11-29): two details of the board test of 2.3.34-77 (testAgent, PASS otherwise).**
+
+- FIXED `lua/data.lua` (`lockin-transport-common v1`, rev 1.1; App-generic, FFI contract `rp_lua_data()` unchanged):
+  the endpoint now calls `rp_lua_data()` **only if this App is the one the rp_module considers running**. Before, it
+  only asked `dlopen(RTLD_NOLOAD)` whether the App's `controllerhf.so` was mapped in the nginx worker. But the App list
+  of the main menu `dlopen()`s every App (`is_controller_ok()`), and a library that can not be unloaded stays mapped
+  without `rp_app_init()`: on OS 2.07, `la_pro`, `spectrumpro`, `streaming_manager` stay for good. A lock-in App in that
+  state would have been called with an empty state. It was safe in 2.3.34-77 only because the `.so` of `_h` / `_hf`
+  does unload. Now `data.lua` reads `rp_module_ctx`, the global of the rp_module that POST /data uses (exported by the
+  nginx of the board, `readelf` of the 2.00-35/2.04 binary), only its first fields `log, init_func, exit_func,
+  desc_func, id`. Those are the same in 0.95, 2.00-35 and 2025.2 (2.07) (typedef `lpjs_rp_module_ctx_head_v1`).
+  It calls the App only if `app.id` is this App id, and the `rp_app_init` of the resident `controllerhf.so` is the
+  `app.init_func` the module loaded. Otherwise: status ERROR, as before. With a foreign App, `app.id` is now the
+  running App (`main_menu`; it said `la_pro`, the first resident `.so` in alphabetical order). If this App runs from
+  another instance (folder replaced), the answer is `app.id ""`, so the page restarts it. If `rp_module_ctx` can not be
+  found, the answer is HTTP 404, so the page and `control_finn.py` use POST /data (with its leak, but correct).
+  The listing of `apps/` with `io.popen("ls")` is gone.
+- Packaging (`Makefile`): the zip / tar.gz take only the entries of the App (`lock_in+pid_harmonic`, `resources`,
+  `upload_app.sh`, `CHANGELOG.md`, `README.md`), not `*`. The new `pkg_check` stops the build if `target/` holds
+  anything else. `make tar` also writes `archive/<package>.md5`: the md5 of every file of the package, to check an
+  install against. The extra `scope++/` folder and the wrong `pkg_md5.txt` reported for the 2.3.34-77 tar.gz were
+  **not** in the package (its listing has only the App's files). They were in a test staging folder shared with the
+  test of scope++ 1.1.2-6. No package built since 2026-11-26 in any repo is contaminated.
+- Tests: `lua_data_test.py` 47 checks (was 34). The App is now loaded / unloaded by `test/rp_module_mock.c`
+  (`rp_module_ctx` with the layouts of 2.00-35 and 2025.2, bazaar?start / stop / App list). Section G covers: a mapped
+  but not running copy of this App is never called (rev 1.0 would have called it), `app.id` `main_menu` with a resident
+  foreign `.so`, another instance refused, a failed start, no `rp_module_ctx` gives 404, and the header layout checked
+  against `study_refs` and against the `.dynsym` of the board's nginx. `test/lua_api_mock.c` got
+  `rp_app_init/exit/desc` and call counters.
+
 - ADDED `location = /lock_in+pid_harmonic/data` in `nginx.conf` -> `lua/data.lua` (LuaJIT FFI, in the nginx worker):
   reads the body with `ngx.req.read_body()` (the request is finalized: no fd left), gets the controllerhf.so loaded
   by the rp_module with `dlopen(RTLD_NOW | RTLD_NOLOAD)` (never a second copy) and calls `rp_lua_data()`. Same JSON in
@@ -113,7 +143,8 @@ GET /data (polling) does not leak and is unchanged; the App keeps running when t
   `postParamsChunks()` against an nginx model; the page of 2.3.33 fails 22). The harnesses of `lock_capture_ui_sim`,
   `lock_ctrl_ui_sim`, `osc_presets_sim`, `config_load_window_sim` load the `[LUA DATA]` block (still work with older
   pages); `auto_set_c_sim/run.sh` defines `LUA_DATA_APP_ID`. All the other tests unchanged and passing.
-- `controllerhf.so` rebuilt; FPGA unchanged. Package `lock_in+pid_harmonic-2.3.34-77-devbuild`. Not tested on a board
+- `controllerhf.so` rebuilt; FPGA unchanged. Package `lock_in+pid_harmonic-2.3.34-77-devbuild` (board test PASS on
+  OS 2.07 and 2.04-35), 2nd build `2.3.34-78` (not tested on a board yet)
   (guide: `reportes/lock-in_pid_h/2026-11-27_v2334_guia_prueba_fugas.md`, Apps folder).
 
 ## v2.3.33 - 2026-11-26 - Calibration of the EEPROM in the universal format (5 / 6, Gen2), ADC offset subtracted, calibration in the display (Raw Mode off), Raw Mode = plain integers (port of lock_in+pid 2.2.17; C controller + web page, FPGA unchanged)

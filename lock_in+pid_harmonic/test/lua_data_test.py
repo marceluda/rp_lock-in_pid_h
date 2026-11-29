@@ -2,14 +2,16 @@
 # -*- coding: utf-8 -*-
 """
 lock_in+pid_harmonic 2.3.34: the endpoint POST <App URL>/data (fd leak of POST /data fixed), without a board.
+(2nd build, data.lua rev 1.1: the running App is read from rp_module_ctx of the rp_module, section G.)
 
     python3 -I lock_in+pid_harmonic/test/lua_data_test.py      (from the root of the repository or anywhere)
 
 The endpoint is the location `= /<App id>/data` of nginx.conf, which runs lua/data.lua (LuaJIT FFI) in the nginx
-worker: App id from the URI -> dlopen(apps/<id>/controllerhf.so, RTLD_NOW | RTLD_NOLOAD) -> dlsym("rp_lua_data") ->
-call -> dlclose. There is no LuaJIT on the PC: the same steps are made here with ctypes on a host build of
-src/lua_data.c + src/lua_json.c + test/lua_api_mock.c (the API of src/main.c), and the Lua file is checked against
-the C names and the nginx.conf location. Ported from test/control_finn_data_test.py of lock_in+pid_harmonic 3.0.0
+worker: App id from the URI -> rp_module_ctx.app (id, init_func) says this App runs -> dlopen(apps/<id>/controllerhf.so,
+RTLD_NOW | RTLD_NOLOAD) -> its dlsym("rp_app_init") == app.init_func -> dlsym("rp_lua_data") -> call -> dlclose. There is no LuaJIT on the PC: the same steps are made here with ctypes on a host build of
+src/lua_data.c + src/lua_json.c + test/lua_api_mock.c (the API of src/main.c), loaded and unloaded by
+test/rp_module_mock.c (rp_module_ctx and bazaar?start / stop / the App list, layouts of 2.00-35 and 2025.2), and the
+Lua file is checked against the C names and the nginx.conf location. Ported from test/control_finn_data_test.py of lock_in+pid_harmonic 3.0.0
 (rp_lock-in_pid_h_JS, devJS), without the websocket parts.
 
   A. dlopen(RTLD_NOLOAD) semantics: NULL before the "rp_module" loads the .so and after it unloads it; the SAME
@@ -21,6 +23,10 @@ the C names and the nginx.conf location. Ported from test/control_finn_data_test
      (old App, or nginx not restarted) -> /data and it stays there; the App not loaded / another App loaded.
      Old client (control_finn.py of 2.3.33, commit 2d8fac0, POST /data only) <-> new App: works (through /data, as before).
   E. lua/data.lua and nginx.conf: names, path, location, App id from the URI, blocks balanced, packaging.
+  G. Running App (data.lua rev 1.1): a controllerhf.so that is only still mapped (the App list of the menu dlopen()s
+     every App; C++ ones stay, OS 2.07: la_pro...) is never called; app.id = the running App (main_menu, not the first
+     resident .so); same path but another instance -> refused; no rp_module_ctx -> 404 (clients use POST /data);
+     rp_module_ctx head (log, init, exit, desc, id) read right with both layouts; the struct prefix in study_refs.
   F. App-generic sources: the same lua_data.c / lua_json.c built with another App id answer that id; only
      rp_lua_data is exported (rpld_* hidden, also without -fvisibility=hidden); the FFI contract (signature + typedef
      name) is the frozen one, the same as lock_in+pid_harmonic 3.0.0.
@@ -88,6 +94,15 @@ OTHER = os.path.join(APPS, 'other_app', 'controllerhf.so')
 with open(os.path.join(tmp, 'other.c'), 'w') as f:
     f.write('int rp_app_init(void) { return 0; }\n')
 subprocess.check_call(['gcc', '-shared', '-fPIC', '-o', OTHER, os.path.join(tmp, 'other.c')])
+for extra in ('main_menu', 'aa_cpp_lib'):            # main_menu, and a foreign App whose .so stays mapped (la_pro of 2.07)
+    os.makedirs(os.path.join(APPS, extra))
+    subprocess.check_call(['gcc', '-shared', '-fPIC', '-o', os.path.join(APPS, extra, 'controllerhf.so'),
+                           os.path.join(tmp, 'other.c')])
+MOD_SO = os.path.join(tmp, 'rp_module_mock.so')
+MOD_SO200 = os.path.join(tmp, 'rp_module_mock_200.so')
+for out, extra in ((MOD_SO, []), (MOD_SO200, ['-DRP_MODULE_LAYOUT_200'])):
+    subprocess.check_call(['gcc', '-Wall', '-Werror', '-shared', '-fPIC', '-o', out, os.path.join(HERE, 'rp_module_mock.c'),
+                           '-ldl', '-Wl,-Bsymbolic'] + extra)   # -Bsymbolic: each mock writes its own rp_module_ctx (G9)
 
 libc = ctypes.CDLL(None)
 dlopen = libc.dlopen
@@ -96,7 +111,25 @@ dlsym = libc.dlsym
 dlsym.restype, dlsym.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_char_p]
 dlclose = libc.dlclose
 dlclose.restype, dlclose.argtypes = ctypes.c_int, [ctypes.c_void_p]
-RTLD_LAZY, RTLD_NOW, RTLD_NOLOAD = 1, 2, 4
+RTLD_LAZY, RTLD_NOW, RTLD_NOLOAD, RTLD_GLOBAL, RTLD_NODELETE = 1, 2, 4, 0x100, 0x1000
+
+
+class CtxHead(ctypes.Structure):
+    """lpjs_rp_module_ctx_head_v1 of lua/data.lua: the first fields of rp_module_ctx"""
+    _fields_ = [('log', ctypes.c_void_p), ('init_func', ctypes.c_void_p), ('exit_func', ctypes.c_void_p),
+                ('desc_func', ctypes.c_void_p), ('id', ctypes.c_char_p)]
+
+
+def running_app():
+    """running_app() of lua/data.lua: (id, init_func) of rp_module_ctx; ('', None) if none; (None, None) if not exported"""
+    p = dlsym(None, b'rp_module_ctx')                  # RTLD_DEFAULT
+    if not p:
+        return None, None
+    ctx = CtxHead.from_address(p)
+    if not ctx.init_func or not ctx.id:
+        return '', None
+    i = ctx.id.decode(errors='replace')
+    return (i if ID_OK.match(i) else re.sub(r'[^\w.+-]', '?', i)), ctx.init_func
 FN = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_char_p, ctypes.c_int)
 ID_OK = re.compile(r'^[\w.+-]+$')
 
@@ -109,29 +142,28 @@ def app_from_uri(uri):
     return m.group(1)
 
 
-def loaded_app_id(app_id):
-    """loaded_app_id() of lua/data.lua: the folder of apps/ whose controllerhf.so is loaded (dlopen RTLD_NOLOAD)"""
-    for name in sorted(os.listdir(APPS)):
-        if name == app_id or not ID_OK.match(name):
-            continue
-        hh = dlopen(os.path.join(APPS, name, 'controllerhf.so').encode(), RTLD_NOW + RTLD_NOLOAD)
-        if hh:
-            dlclose(hh)
-            return name
-    return ''
+def not_loaded(app_id, other):
+    return 200, json.dumps({'app': {'id': other}, 'status': 'ERROR',
+                            'reason': f'Application not loaded ({app_id})' + (f'; loaded: {other}' if other else '')})
 
 
 def lua_data(body, uri=f'/{APP_ID}/data', path=None):
-    """What lua/data.lua does (ffi -> ctypes). Returns (HTTP status, body text)"""
+    """What lua/data.lua (rev 1.1) does (ffi -> ctypes). Returns (HTTP status, body text)"""
     app_id = app_from_uri(uri)
     if app_id is None:
         return 404, json.dumps({'status': 'ERROR', 'reason': 'bad App id in the URI'})
     path = path or os.path.join(APPS, app_id, 'controllerhf.so')
+    run_id, run_init = running_app()
+    if run_id is None:
+        return 404, json.dumps({'status': 'ERROR', 'reason': 'running App unknown (rp_module_ctx not found): use POST /data'})
+    if run_id != app_id:
+        return not_loaded(app_id, run_id)
     h = dlopen(path.encode(), RTLD_NOW + RTLD_NOLOAD)
-    if not h:
-        other = loaded_app_id(app_id)
-        return 200, json.dumps({'app': {'id': other}, 'status': 'ERROR',
-                                'reason': f'Application not loaded ({app_id})' + (f'; loaded: {other}' if other else '')})
+    if not h or dlsym(h, b'rp_app_init') != run_init:
+        if h:
+            dlclose(h)
+        return 200, json.dumps({'app': {'id': ''}, 'status': 'ERROR', 'reason': f'Application not loaded ({app_id}): its '
+                                'controllerhf.so is not the instance loaded by the rp_module, restart the App'})
     try:
         sym = dlsym(h, b'rp_lua_data')
         if not sym:
@@ -146,9 +178,23 @@ def jd(body, **kw):
 
 
 # ---- A. RTLD_NOLOAD ----------------------------------------------------------------------------------------------------
-check('A1 not loaded by the rp_module: dlopen(RTLD_NOLOAD) gives NULL -> "Application not loaded"',
-      jd(b'')['status'] == 'ERROR' and not dlopen(SO.encode(), RTLD_NOW + RTLD_NOLOAD))
-hmod = dlopen(SO.encode(), RTLD_LAZY)                       # the rp_module loads the App
+st, txt = lua_data(b'')
+check('A0 no rp_module_ctx in the process (an nginx without the export): HTTP 404, so the clients use POST /data',
+      st == 404 and 'rp_module_ctx' in txt, f'{st} {txt}')
+MOD = ctypes.CDLL(MOD_SO, mode=RTLD_NOW | RTLD_GLOBAL)       # the rp_module (its rp_module_ctx in the global scope)
+MOD.mod_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+MOD.mod_list.argtypes = [ctypes.c_char_p]
+
+
+def start(app_id, path=None):
+    return MOD.mod_start((path or os.path.join(APPS, app_id, 'controllerhf.so')).encode(), app_id.encode())
+
+
+d = jd(b'')
+check('A1 not loaded by the rp_module: app.id "", "Application not loaded", and dlopen(RTLD_NOLOAD) gives NULL',
+      d['status'] == 'ERROR' and d['app']['id'] == '' and not dlopen(SO.encode(), RTLD_NOW + RTLD_NOLOAD), json.dumps(d))
+check('A1b bazaar?start of the App (mock of the rp_module): loaded and rp_app_init() called', start(APP_ID) == 0)
+hmod = dlopen(SO.encode(), RTLD_NOW | RTLD_NOLOAD)          # the instance of the rp_module (a reference of the test)
 fn_ptr = {n: dlsym(hmod, n.encode()) for n in ('mock_value', 'mock_set_calls', 'mock_last_len')}
 mock_value = ctypes.CFUNCTYPE(ctypes.c_float, ctypes.c_char_p)(fn_ptr['mock_value'])
 mock_set_calls = ctypes.CFUNCTYPE(ctypes.c_int)(fn_ptr['mock_set_calls'])
@@ -295,22 +341,105 @@ if old_src.returncode == 0 and '_data_endpoint' not in old_src.stdout and 'data_
 else:
     print('skip C6 (commit 2d8fac0 not found)')
 
-dlclose(hmod)                                  # the rp_module unloads the App
+dlclose(hmod)                                  # the reference of the test
+MOD.mod_stop()                                 # bazaar?stop: the rp_module unloads the App
 with warnings.catch_warnings(record=True) as w:
     warnings.simplefilter('always')
     m = osc.scope_mode()
 check('C7 App not loaded: scope_mode() None with the warning of before (no fallback to /data)',
       m is None and any('loaded App' in str(x.message) for x in w) and osc.data_endpoint == 'app', str([str(x.message) for x in w])[:160])
 check('C8 dlopen(RTLD_NOLOAD) after the unload: NULL again', not dlopen(SO.encode(), RTLD_NOW + RTLD_NOLOAD))
-hoth = dlopen(OTHER.encode(), RTLD_LAZY)
+start('other_app')
 d = jd(b'{"datasets":{"params":{}}}')
 check('C9 another App loaded: status ERROR, app.id = that App (its folder), reason names it; nothing loaded',
       d['status'] == 'ERROR' and d['app']['id'] == 'other_app' and 'loaded: other_app' in d['reason'] and
       not dlopen(SO.encode(), RTLD_NOW + RTLD_NOLOAD), json.dumps(d))
-dlclose(hoth)
+MOD.mod_stop()
 d = jd(b'')
 check('C10 no App loaded: app.id "" (as POST /data with no App)', d['status'] == 'ERROR' and d['app']['id'] == '', json.dumps(d))
 srv.shutdown()
+
+# ---- G. the running App (data.lua rev 1.1) ------------------------------------------------------------------------------
+mock_get_calls = ctypes.CFUNCTYPE(ctypes.c_int)(dlsym(dlopen(SO.encode(), RTLD_LAZY), b'mock_get_calls'))   # keeps SO mapped
+# (from here the test holds a reference: the .so of the App stays mapped, as a C++ controllerhf.so does after the menu)
+start('main_menu')
+for a in sorted(os.listdir(APPS)):                     # the App list of the main menu: load + unload of every App
+    MOD.mod_list(os.path.join(APPS, a, 'controllerhf.so').encode())
+hstick = dlopen(os.path.join(APPS, 'aa_cpp_lib', 'controllerhf.so').encode(), RTLD_LAZY | RTLD_NODELETE)  # never unloaded
+g0 = mock_get_calls()
+d = jd(b'{"datasets":{"params":{"trig_mode":1}}}')
+check('G1 main menu running, foreign .so still mapped (first in alphabetical order): app.id main_menu (2.07: was la_pro)',
+      d['status'] == 'ERROR' and d['app']['id'] == 'main_menu' and 'loaded: main_menu' in d['reason'], json.dumps(d))
+resident = dlopen(SO.encode(), RTLD_NOW + RTLD_NOLOAD)
+check('G2 THIS App\'s controllerhf.so still mapped but not running: rp_lua_data never called, nothing applied',
+      bool(resident) and mock_get_calls() == g0 and mock_value(b'trig_mode') != 1, f'{mock_get_calls()} {g0}')
+if resident:
+    dlclose(resident)
+start('other_app')
+g0 = mock_get_calls()
+d = jd(b'')
+check('G3 another App running, this .so mapped: app.id other_app, not called',
+      d['app']['id'] == 'other_app' and mock_get_calls() == g0, json.dumps(d))
+MOD.mod_stop()
+d = jd(b'')
+check('G4 no App running (after bazaar?stop), this .so mapped: app.id "", not called', d['app']['id'] == '' and
+      mock_get_calls() == g0, json.dumps(d))
+# the logic of rev 1.0 (RTLD_NOLOAD only) would have called the mapped, not running copy:
+h10 = dlopen(SO.encode(), RTLD_NOW + RTLD_NOLOAD)
+check('G5 (why rev 1.1) with rev 1.0 (only RTLD_NOLOAD) that mapped copy would have been called', bool(h10))
+if h10:
+    dlclose(h10)
+APPS2 = os.path.join(tmp, 'apps2', APP_ID)             # the module runs THIS App id from another file (folder replaced)
+os.makedirs(APPS2)
+SO_B = os.path.join(APPS2, 'controllerhf.so')
+build(SO_B)
+start(APP_ID, SO_B)
+g0 = mock_get_calls()
+d = jd(b'{"datasets":{"params":{"trig_mode":1}}}')
+check('G6 running id = this App but apps/<id>/controllerhf.so is another instance (rp_app_init differs): refused, '
+      'app.id "" (the page restarts the App), not called', d['status'] == 'ERROR' and d['app']['id'] == '' and
+      'not the instance' in d['reason'] and mock_get_calls() == g0, json.dumps(d))
+MOD.mod_stop()
+check('G7 bazaar?start of this App: running again -> OK (the mapped copy is the instance the module loads)',
+      start(APP_ID) == 0 and jd(b'')['status'] == 'OK' and mock_get_calls() == g0 + 1)
+MOD.mod_stop()
+st = MOD.mod_start(os.path.join(tmp, 'missing', 'controllerhf.so').encode(), b'broken_app')
+d = jd(b'')
+check('G8 failed bazaar?start (dlopen fails, rp_module keeps app.id but no init_func): app.id "" as POST /data',
+      st != 0 and d['app']['id'] == '' and d['status'] == 'ERROR', json.dumps(d))
+ok = True
+for so, n_ws in ((MOD_SO200, 11), (MOD_SO, 12)):
+    hm = ctypes.CDLL(so, mode=RTLD_NOW)                # RTLD_LOCAL: its rp_module_ctx read through its handle
+    hm.mod_start.argtypes = [ctypes.c_char_p, ctypes.c_char_p]
+    hm.mod_start(OTHER.encode(), b'other_app')
+    head = CtxHead.from_address(dlsym(hm._handle, b'rp_module_ctx'))
+    ok = ok and head.id == b'other_app' and head.init_func == dlsym(dlopen(OTHER.encode(), RTLD_NOW + RTLD_NOLOAD), b'rp_app_init')
+    hm.mod_stop()
+    if ctypes.sizeof(ctypes.c_void_p) == 4:            # on the board: 92 B (2.00-35, readelf of rp2_bin/nginx) / 96 B
+        ok = ok and hm.mod_ctx_size() == (92 if n_ws == 11 else 96)
+check('G9 lpjs_rp_module_ctx_head_v1 reads id / init_func right with the layouts of 2.00-35 and 2025.2', ok)
+SR = os.path.join(ROOT, '..', 'study_refs')
+hdrs = [os.path.join(SR, v, 'Bazaar', 'nginx', 'ngx_ext_modules', 'ngx_http_rp_module', 'include', 'rp_bazaar_app.h')
+        for v in ('rp-2.00-35', 'rp-2025.2')]
+if all(os.path.exists(x) for x in hdrs):
+    ok = True
+    for x in hdrs:
+        t = re.sub(r'/\*.*?\*/', '', open(x).read(), flags=re.S)
+        b = t[t.index('typedef struct rp_bazaar_app_s'):]
+        f = re.findall(r'^\s*\w+\s+\*?\s*(\w+)\s*;', b, flags=re.M)[:4]
+        ok = ok and f == ['init_func', 'exit_func', 'desc_func', 'id']
+        mh = open(x.replace('rp_bazaar_app.h', 'ngx_http_rp_module.h')).read()
+        ok = ok and re.search(r'ngx_http_rp_ctx_s \{\s*ngx_log_t\s*\*log;\s*(/\*.*?\*/\s*)?rp_bazaar_app_t app;', mh, re.S) is not None
+    check('G10 study_refs (2.00-35, 2025.2): rp_module_ctx = {log, app}, app starts init, exit, desc, id (the head read)', ok)
+else:
+    print('skip G10 (study_refs not found)')
+nginx_bin = os.path.join(SR, 'rp2_bin', 'nginx')
+if os.path.exists(nginx_bin):
+    ds = subprocess.run(['readelf', '--dyn-syms', '-W', nginx_bin], capture_output=True, text=True).stdout
+    check('G11 the nginx of the board (rp2_bin, 2.00-35/2.04) exports rp_module_ctx (OBJECT GLOBAL, 92 B)',
+          re.search(r'\s92 OBJECT\s+GLOBAL\s+DEFAULT\s+\d+ rp_module_ctx$', ds, re.M) is not None)
+else:
+    print('skip G11 (study_refs/rp2_bin/nginx not found)')
 
 # ---- E. lua/data.lua and nginx.conf ---------------------------------------------------------------------------------------
 lua = open(os.path.join(APPDIR, 'lua', 'data.lua')).read()
@@ -340,9 +469,13 @@ up = open(os.path.join(APPDIR, 'upload_app.sh')).read()
 smk = open(os.path.join(SRC, 'Makefile')).read()
 check('E6 lua/ packaged (Makefile target + upload, upload_app.sh); lua_data.o lua_json.o built with -DLUA_DATA_APP_ID',
       mk.count(' c lua ') >= 2 and ' c lua ' in up and 'lua_data.o lua_json.o' in smk and '-DLUA_DATA_APP_ID=' in smk)
-check('E7 loaded_app_id() lists apps/ and probes each controllerhf.so with RTLD_NOLOAD (no load)',
-      'local function loaded_app_id()' in lua and '"ls -1 " .. APPS_DIR' in lua and
-      'ffi.C.dlopen(APPS_DIR .. name .. "/controllerhf.so", RTLD_NOW + RTLD_NOLOAD)' in lua and 'ffi.C.dlclose(hh)' in lua)
+check('E7 rev 1.1: running App from rp_module_ctx (dlsym RTLD_DEFAULT, head v1), rp_app_init == app.init_func before '
+      'the call, 404 if not exported; no listing of apps/ any more',
+      'ffi.C.dlsym(nil, "rp_module_ctx")' in lua and 'ffi.cast("lpjs_rp_module_ctx_head_v1 *", p)' in lua and
+      'pcall(ffi.cdef, "typedef struct { void *log; void *init_func; void *exit_func; void *desc_func; char *id; } '
+      'lpjs_rp_module_ctx_head_v1;")' in lua and 'ffi.C.dlsym(h, "rp_app_init") ~= run_init' in lua and
+      'ngx.status = 404' in lua and 'io.popen' not in lua and 'loaded_app_id' not in lua and
+      lua.index('if run_id ~= APP_ID then') < lua.index('local h = ffi.C.dlopen(SO') < lua.index('"rp_lua_data"'))
 
 # ---- F. App-generic C, exports, frozen contract -------------------------------------------------------------------------
 SO2 = os.path.join(tmp, 'scope_plus.so')
@@ -365,8 +498,18 @@ check('F4 frozen FFI contract: const char *rp_lua_data(const char *body, int len
 js_lua = os.path.join(ROOT, '..', 'rp_lock-in_pid_h_JS', 'lock_in+pid_harmonic', 'lua', 'data.lua')
 if os.path.exists(js_lua):
     jl = open(js_lua).read()
-    same = all(x in jl for x in re.findall(r'pcall\(ffi\.cdef, "[^"]*"\)', lua))
-    check('F5 the ffi.cdef declarations are identical to those of lock_in+pid_harmonic 3.0.0 (same worker, first one wins)', same)
+
+    def cdefs(t):                                     # declared name -> declaration
+        out = {}
+        for x in re.findall(r'pcall\(ffi\.cdef, "([^"]*)"\)', t):
+            m = re.search(r'\(\*(\w+)\)|(\w+)\s*;\s*$|(\w+)\s*\(', x)
+            out[next(g for g in m.groups() if g)] = x
+        return out
+    cl, cj = cdefs(lua), cdefs(jl)
+    same = all(cl[k] == cj[k] for k in cl if k in cj) and all(k in cl for k in cj)
+    check('F5 the ffi.cdef declarations of lock_in+pid_harmonic 3.0.0 are here, identical (same worker, first one wins); '
+          'new ones (rev 1.1) have new names', same and 'lpjs_rp_module_ctx_head_v1' in cl and
+          'lpjs_rp_module_ctx_head_v1' not in cj, f'{sorted(cl)} / {sorted(cj)}')
 else:
     print('skip F5 (rp_lock-in_pid_h_JS not found)')
 common = ['src/lua_data.c', 'src/lua_json.c', 'src/lua_json.h', 'lua/data.lua']

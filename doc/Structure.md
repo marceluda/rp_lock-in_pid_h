@@ -76,10 +76,14 @@ flowchart LR
 **`POST <App>/data` (v2.3.34; variant L of `reportes/portar_fix_nginx_masters.md`, Apps folder).** The location
 `= /lock_in+pid_harmonic/data` of `nginx.conf` runs `lua/data.lua` in the nginx worker (same thread as the rp_module, no new
 thread nor lock): it takes the App id from the URI, reads the body with `ngx.req.read_body()` (lua-nginx-module finalizes
-the request, so no fd is left, unlike `POST /data`), gets the `controllerhf.so` loaded by the rp_module with
-`dlopen(RTLD_NOW | RTLD_NOLOAD)` (NULL if it is not loaded: then it answers status ERROR with the id of the App that is
-loaded, found the same way in `apps/*/controllerhf.so`), calls `rp_lua_data()` of `src/lua_data.c` through LuaJIT FFI
-and `dlclose()`s its reference. `rp_lua_data()` parses `datasets.params` (`src/lua_json.c`), calls `rp_set_params()` and
+the request, so no fd is left, unlike `POST /data`), checks that this App is the one the rp_module runs (2.3.34-78,
+`data.lua` rev 1.1: `rp_module_ctx.app.id` of the rp_module, exported by nginx, is this App id; read through the head
+`log, init_func, exit_func, desc_func, id`, common to 0.95 / 2.00-35 / 2025.2), gets its `controllerhf.so` with
+`dlopen(RTLD_NOW | RTLD_NOLOAD)` and checks that its `rp_app_init` is the `app.init_func` the module loaded (a `.so`
+only still mapped after the App list of the menu is never called). Otherwise it answers status ERROR with
+`app.id` = the running App ('' if none, or if this App runs from another instance); without `rp_module_ctx` it answers
+404 (the clients then use `POST /data`). Then it calls `rp_lua_data()` of `src/lua_data.c` through LuaJIT FFI and
+`dlclose()`s its reference. `rp_lua_data()` parses `datasets.params` (`src/lua_json.c`), calls `rp_set_params()` and
 answers `rp_get_params()` with the numbers printed as cJSON, i.e. the answer of `POST /data`. Its signature
 `const char *rp_lua_data(const char *body, int len)` and the typedef name `lpjs_rp_lua_data_fn` of `data.lua` are
 **frozen** for every App (ffi.cdef declarations are shared by all the Apps in a worker, the first one wins). In the page
