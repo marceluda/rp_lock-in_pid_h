@@ -1,6 +1,6 @@
 # Remote control
 
-How to control `lock_in+pid_harmonic` **v2.3.32** (branch `master`; nothing of the remote control changed in v2.3.31 and v2.3.32, which only change the web page) from a program, without the web page. The registers are
+How to control `lock_in+pid_harmonic` **v2.3.34** (branch `master`; v2.3.34: the params of the C controller go to `POST /lock_in+pid_harmonic/data`, which does not leave connections open, see [`/data`](#data-the-scope-of-the-c-controller)) from a program, without the web page. The registers are
 described in [FPGA.md](FPGA.md); the meaning of each instrument in [App.md](App.md).
 
 - [Options](#options)
@@ -135,22 +135,44 @@ worker resets and configures the scope once and then does not arm it; `src/main.
 `src/worker.c`), which is what a Single acquisition of the page does:
 
 ```bash
+# v2.3.34: endpoint of the App (no connection left open on the board)
+curl -s -X POST -H 'Content-Type: application/json' \
+     -d '{"datasets":{"params":{"trig_mode":2}}}' http://rp-XXXXXX.local/lock_in+pid_harmonic/data
+# {"app":{"id":"lock_in+pid_harmonic","version":"2.3.34-..."},"datasets":{"params":{..., "trig_mode":2, ...}},"status":"OK"}
+# before v2.3.34 (or if the one above answers 404/405): the /data of the Ecosystem, same JSON (leaks 1 fd per POST)
 curl -s -X POST -H 'Content-Type: application/json' \
      -d '{"datasets":{"params":{"trig_mode":2}}}' http://rp-XXXXXX.local/data
-# {"app":{"id":"lock_in+pid_harmonic"},"datasets":{"params":{..., "trig_mode":2, ...}}}
 ```
+
+**v2.3.34: `POST /lock_in+pid_harmonic/data`.** A location of the `nginx.conf` of the App (`lua/data.lua`, LuaJIT FFI)
+calls `rp_lua_data()` (`src/lua_data.c`) of the `controllerhf.so` loaded by the Ecosystem: the same JSON in and out as
+`POST /data`, but the request is finalized by nginx (no connection left open, see the
+[known issue](#known-issue-of-the-ecosystem-post-data-leaves-connections-open)), and the body is read whole (no
+problem with headers and body in two TCP segments, no 600 B limit). Differences with `POST /data`:
+
+- if this App is not the loaded one it answers `{"app":{"id":"<loaded App or ''>"},"status":"ERROR","reason":"Application
+  not loaded (lock_in+pid_harmonic)[; loaded: <id>]"}` and applies nothing (`POST /data` applies the params to whatever
+  App is loaded);
+- a body that is not JSON / without `datasets.params`: `status` `ERROR` with `reason` (`POST /data` never answers);
+- more than `PARAMS_NUM` (225) params: `status` `ERROR`, `reason` `Too many parameters`, nothing applied;
+- numbers sent as strings (`"2"`) are taken too.
+
+It exists only after nginx has read the new `nginx.conf`: **restart nginx after installing the App**
+(`systemctl restart redpitaya_nginx`). Before that, and on 2.3.33 and older, it answers 404 (or 405): the page and
+`control_finn.py` then use `POST /data` as before. The `/data` of the Ecosystem still works for old clients.
 
 `trig_mode` 0 gives the scope back in Auto, 1 in Normal; `{}` (empty params) only reads. Rules found on the
 board (v2.3.16):
 
-- Use **only `POST /data`**. `GET /data` with another 2.0 App loaded crashes the nginx worker; check
-  `app.id` in the answer of a POST before acting.
+- Use **only POST** (`/lock_in+pid_harmonic/data`, or `/data`). `GET /data` with another 2.0 App loaded crashes the
+  nginx worker; check `app.id` in the answer of a POST before acting.
 - The `/data` handler of the Ecosystem (nginx module of Red Pitaya) only reads the body that arrives **in the
   same TCP segment as the headers**. `curl` does so; Python `requests` / `http.client` send headers and body
   in two `send()` calls, and ~30 % of their requests got no answer. `control_finn.py` sends the whole request
   in one `send()` (`_post_json_one_send()`, own socket, `Connection: close`, 0.8 s per attempt and 2 retries:
   `DATA_TIMEOUT`, `DATA_RETRIES`).
-- Every `POST /data` leaves one open connection on the board: see the next sections.
+- Every `POST /data` leaves one open connection on the board: see the next sections. `POST /lock_in+pid_harmonic/data`
+  (v2.3.34) does not, and reads the body whole (the one-send rule is not needed there; `control_finn.py` keeps it).
 
 ### Other endpoints
 
@@ -169,7 +191,10 @@ the board: the handler answers `Connection: close` but never closes the socket. 
 and the web page itself; `GET` requests do not leak (measured on RP2, `devAgent.md` problem 55). The worker
 has 1024 file descriptors (`worker_connections 1024`), so after about 1000 POST since nginx was (re)started
 **the web server of the board stops answering** (also the page and the main menu) until nginx is restarted.
-This is not a bug of the App and is not fixed (it should be reported to Red Pitaya, module `ngx_http_rp_module`).
+This is not a bug of the App and is not fixed in the Ecosystem (it should be reported to Red Pitaya, module
+`ngx_http_rp_module`; still there on OS 2.07). **Since v2.3.34 the App avoids it**: the page and `control_finn.py` post to
+`/lock_in+pid_harmonic/data` (above) and fall back to `/data` only when that endpoint answers 404/405 (nginx not restarted
+after the install). Old clients that post to `/data` still leak.
 
 - How many: count them on the board with `ss -tn state close-wait '( sport = :80 )' | tail -n +2 | wc -l`.
   The web page makes one POST per change and 5-9 per Config → load; in the tests 15 config loads raised the
@@ -359,8 +384,12 @@ of the old App: do not use them on a board with format 5 / 6, nor without a back
 
 ### `POST /data` made by each function
 
-Only the scope functions use `POST /data` (one connection each, + 1 per retry when there is no answer); the
-register access and all the helpers of the previous table are GET requests.
+Only the scope functions POST (one request each, + 1 per retry when there is no answer); the register access and all
+the helpers of the previous table are GET requests. **v2.3.34:** these POSTs go to `<App URL>/data`
+(`rp.osc.data_endpoint` = `'app'`, no connection left open); only if its first answer is 404/405 (or not JSON: an App
+without it, or nginx not restarted after the install) they go to `/data` of the Ecosystem from then on
+(`data_endpoint` = `'root'`, 1 fd each as before). "Application not loaded" is not a fallback. `rp.osc.post_count`
+counts the attempts on whichever endpoint is in use.
 
 | Call | `POST /data` |
 |---|---|

@@ -1,6 +1,6 @@
 # Internal structure
 
-How `lock_in+pid_harmonic` v2.3.32 (branch `master`) is built: the three layers (web page, server, FPGA), how they talk, and
+How `lock_in+pid_harmonic` v2.3.34 (branch `master`) is built: the three layers (web page, server, FPGA), how they talk, and
 how the instruments are connected inside the FPGA. Registers: [FPGA.md](FPGA.md). Specifications:
 [App.md](App.md). Source tree and build: [Devel.md](Devel.md).
 
@@ -34,11 +34,11 @@ flowchart LR
     PY["py/*.py<br/>(hugo.py)"]
     F["FPGA<br/>fpga.bit.bin"]
   end
-  B -- "GET/POST /data (JSON)<br/>/bazaar, /get_client_id" --> N
+  B -- "GET /data (JSON)<br/>/bazaar, /get_client_id" --> N
   N --> C
-  B -- "GET /lock_in+pid_harmonic/lock, /osc, ..." --> L
-  P -- "GET /lock, /osc" --> L
-  P -- "POST /data<br/>(trig_mode only)" --> N
+  B -- "POST /lock_in+pid_harmonic/data (v2.3.34)<br/>GET /lock_in+pid_harmonic/lock, ..." --> L
+  P -- "GET /lock, /osc<br/>POST .../data (trig_mode only)" --> L
+  L -- "lua/data.lua: FFI rp_lua_data()" --> C
   L --> T
   C -- "/dev/mem (mmap)" --> F
   T -- "/dev/mem" --> F
@@ -61,7 +61,8 @@ flowchart LR
 |---|---|---|---|
 | `/bazaar?start=lock_in+pid_harmonic` / `?stop=` | GET | page at start / Restart | start the App (controller + FPGA) / stop the loaded App |
 | `/data` | GET | page, polling (~50 ms; 500 ms with a frozen capture) | parameters (JSON `datasets.params`) and the two scope traces (`datasets.signals`, 1024 points) |
-| `/data` | POST | page, on each change; `control_finn.py` (`trig_mode` only) | changed parameters only, in chunks of at most 600 bytes, with retries (Ecosystem 2.0 hangs with large bodies). The handler only reads a body that arrives with the headers, and every POST leaves a CLOSE-WAIT connection in nginx ([Remote.md](Remote.md#known-issue-of-the-ecosystem-post-data-leaves-connections-open)) |
+| `/lock_in+pid_harmonic/data` | POST | page, on each change and its probe of the loaded App (`probeApp()`); `control_finn.py` (`trig_mode` only) | **v2.3.34.** Same JSON as `POST /data`; served by `lua/data.lua` (see below), no connection left open. The page still sends only the changed parameters in chunks of at most 600 bytes, with retries |
+| `/data` | POST | only as a fallback, when `/lock_in+pid_harmonic/data` answers 404/405 (nginx not restarted after installing the App); old clients | the Ecosystem handler (rp_module): it only reads a body that arrives with the headers, and every POST leaves a CLOSE-WAIT connection in nginx ([Remote.md](Remote.md#known-issue-of-the-ecosystem-post-data-leaves-connections-open)) |
 | `/get_client_id`, `/set_client_id` | GET/POST | page | claim the board like the factory Apps; detect another client |
 | `/lock_in+pid_harmonic/lock?…` | GET | page (streaming IP), Python | run `c/lock`: read/write lock registers ([Remote.md](Remote.md)) |
 | `/lock_in+pid_harmonic/osc?…` | GET | Python | run `c/osc`: read/write scope registers (with `TrgUnlock` since v2.3.15), dump the scope memory |
@@ -71,6 +72,21 @@ flowchart LR
 | `/lock_in+pid_harmonic/check_streaming` | GET | page | 0 if `c/streaming` is running, 1 if not |
 | `/lock_in+pid_harmonic/restart_server` | GET | — | `systemctl restart redpitaya_nginx` |
 | `/lock_in+pid_harmonic/reload_fpga` | GET | — | 0.9x only; on 2.0 answers HTTP 501 and does not touch the FPGA |
+
+**`POST <App>/data` (v2.3.34; variant L of `reportes/portar_fix_nginx_masters.md`, Apps folder).** The location
+`= /lock_in+pid_harmonic/data` of `nginx.conf` runs `lua/data.lua` in the nginx worker (same thread as the rp_module, no new
+thread nor lock): it takes the App id from the URI, reads the body with `ngx.req.read_body()` (lua-nginx-module finalizes
+the request, so no fd is left, unlike `POST /data`), gets the `controllerhf.so` loaded by the rp_module with
+`dlopen(RTLD_NOW | RTLD_NOLOAD)` (NULL if it is not loaded: then it answers status ERROR with the id of the App that is
+loaded, found the same way in `apps/*/controllerhf.so`), calls `rp_lua_data()` of `src/lua_data.c` through LuaJIT FFI
+and `dlclose()`s its reference. `rp_lua_data()` parses `datasets.params` (`src/lua_json.c`), calls `rp_set_params()` and
+answers `rp_get_params()` with the numbers printed as cJSON, i.e. the answer of `POST /data`. Its signature
+`const char *rp_lua_data(const char *body, int len)` and the typedef name `lpjs_rp_lua_data_fn` of `data.lua` are
+**frozen** for every App (ffi.cdef declarations are shared by all the Apps in a worker, the first one wins). In the page
+the `[LUA DATA]` block (`appDataPost()`, l. 116-156) sends the POST of `probeApp()` (l. 3151) and `postParamsChunks()`
+(l. 6234) to `app_data_url` and, on 404/405, the same body to `post_url` (`/data`), which it keeps using until the next
+`probeApp()` (`app_data_mode` 'app' / 'root'). `lua_data.c`, `lua_json.c` / `.h`, `lua/data.lua` and the `[LUA DATA]`
+block are the same in every lock-in App (`lockin-transport-common v1`, canonical copy here, `resources/sync_transport.sh`).
 
 The page keeps three copies of the parameters (`params.orig` from the server, `params.local` edited, the
 unsent changes) and sends only what changed. Read-only values (lock-in outputs, `lock_status`, monitor)

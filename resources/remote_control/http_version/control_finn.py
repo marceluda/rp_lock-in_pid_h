@@ -64,6 +64,15 @@ v2.3.17:
     resolved by every request). IPv4 is preferred; IPv6 is used only if global (a link-local fe80::
     address would need the interface in the URL). If the name can not be resolved, a warning is given
     and the name is used as before. Objects loaded from a .npy file do not resolve (rp.resolve() does).
+
+v2.3.34:
+  - The params of the C controller (scope_stop(), scope_mode(), scope_auto()) go to <App URL>/data, an endpoint of the
+    App (nginx.conf + lua/data.lua) with the same JSON as POST /data that leaves NO connection open in the nginx of the
+    board (POST /data of the Ecosystem leaves one per request, see above). With an App without it (lock_in+pid_harmonic
+    2.3.33 and older, other lock-in Apps not yet updated, or nginx not restarted after installing the App: answer
+    404/405) the first call switches to /data of the Ecosystem, as before. rp.osc.data_endpoint: 'app' / 'root' / None
+    (not known yet). The routes /lock, /osc, /calib and the App id come from the URL as before: nothing else changes.
+    Same change as lock_in+pid_harmonic 3.0.0 (websocket version).
 """
 
 
@@ -96,7 +105,7 @@ HTTP_TIMEOUT = 10
 # Clock of the FPGA: 125 MHz
 TICK = 8e-9
 
-# POST /data to the C controller of the App (scope_stop(), scope_mode(), scope_auto()): timeout of each
+# POST <App URL>/data (or /data) to the C controller of the App (scope_stop(), scope_mode(), scope_auto()): timeout of each
 # attempt [s] (connection + answer; the controller answers in a few ms) and number of extra attempts
 DATA_TIMEOUT = 0.8
 DATA_RETRIES = 2
@@ -230,6 +239,15 @@ def _get(url, params=None, timeout=HTTP_TIMEOUT):
     rurl, headers = _req_url(url)
     return requests.get(rurl, params if params is not None else {}, headers=headers, timeout=timeout)
 
+
+
+def _json_dict(body):
+    """JSON object of an answer body (bytes), or None if it is not one"""
+    try:
+        d = json.loads(body.decode('utf-8', 'replace'))
+    except ValueError:
+        return None
+    return d if isinstance(d, dict) else None
 
 def _post_json_one_send(url, obj, timeout=DATA_TIMEOUT):
     """
@@ -498,7 +516,11 @@ class Osc(_Registers):
         self._web_ref = None           # SIG_REGS when it was confirmed / at the end of the last own acquisition
         self.web_check_reason = ""     # why the cached Single was dropped the last time
         self.quiet_gap = 0.05          # [s] between the two GET /osc reads of the check
-        self.post_count = 0            # POST /data attempts made by this object
+        self.post_count = 0            # parameter POST attempts (<App URL>/data or /data) made by this object
+        # v2.3.34: endpoint of the params of the C controller. 'app': <App URL>/data (Lua endpoint of the App, no fd left
+        # open in the nginx of the board); 'root': /data of the Ecosystem (rp_module, 1 fd left open per POST). None: not
+        # known yet; the first answer 404/405 of <App URL>/data (App without it) switches to 'root'.
+        self.data_endpoint = None
 
     @property
     def has_unlock(self):
@@ -760,23 +782,32 @@ class Osc(_Registers):
             return False
         return True
 
-    # ---- scope of the C controller (web page): POST /data ------------------------------------------
+    # ---- scope of the C controller (web page): POST <App URL>/data (or /data) -----------------------
     # The C controller (controllerhf.so) has its own acquisition loop (worker) on the same scope. After
     # bazaar?start it runs in Auto even if no web page is open, and re-arms the scope continuously.
     # trig_mode = 2 (Single) puts the worker in its idle state (src/main.c rp_set_params(), src/worker.c):
     # it resets and configures the scope once with its own settings and then does not touch it.
-    # Only POST /data is used: GET /data with another 2.0 App loaded crashes the nginx worker (index.html
-    # probeApp()), and a POST with no params is the probe of the page.
+    # Only POST is used (<App URL>/data, /data as a fallback, see _data_post()): GET /data with another 2.0 App
+    # loaded crashes the nginx worker, and a POST with no params is the probe (as probeApp() of index.html).
 
     def _data_url(self):
-        """(URL of /data, id of this App) from the URL of the App (http://host/<app_id>)"""
+        """
+        (URL of the params endpoint, id of this App) from the URL of the App (http://host/<app_id>).
+        v2.3.34: <App URL>/data (Lua endpoint of the App, same JSON as /data, no fd leak), unless the App does not
+        have it (self.data_endpoint == 'root': /data of the Ecosystem, as before).
+        """
         u = urlsplit(self.url)
-        return f'{u.scheme}://{u.netloc}/data', u.path.strip('/').split('/')[-1]
+        app_id = u.path.strip('/').split('/')[-1]
+        if getattr(self, 'data_endpoint', None) == 'root':
+            return f'{u.scheme}://{u.netloc}/data', app_id
+        return f'{u.scheme}://{u.netloc}/{app_id}/data', app_id
 
     def _data_post(self, params, retries=None):
         """
-        POST /data with these params (headers and body in one send: _post_json_one_send()), up to 1 + retries
-        attempts of DATA_TIMEOUT s (the writes of scope_stop() / scope_auto() can be repeated).
+        POST these params to <App URL>/data (v2.3.34: Lua endpoint of the App, no fd left open in nginx; see _data_url())
+        or, if the first answer of <App URL>/data is 404/405 (or not JSON: App without it), to /data of the Ecosystem
+        from then on (self.data_endpoint = 'root'). Headers and body in one send (_post_json_one_send()), up to
+        1 + retries attempts of DATA_TIMEOUT s (the writes of scope_stop() / scope_auto() can be repeated).
         Returns (trig_mode or None, id of the loaded App or None, error text: '' if it answered)
         """
         url, _ = self._data_url()
@@ -786,11 +817,20 @@ class Osc(_Registers):
             self.post_count += 1
             try:
                 status, body = _post_json_one_send(url, {'datasets': {'params': params}}, timeout=DATA_TIMEOUT)
-                d = json.loads(body.decode('utf-8', 'replace')) if 200 <= status < 300 else None
+                d = _json_dict(body) if 200 <= status < 300 else None
+                # v2.3.34: an App without <App URL>/data (404/405, or not a JSON answer the first time): /data of the
+                # Ecosystem from now on
+                if self.data_endpoint is None and (status in (404, 405) or (200 <= status < 300 and d is None)):
+                    self.data_endpoint = 'root'
+                    url, _ = self._data_url()
+                    status, body = _post_json_one_send(url, {'datasets': {'params': params}}, timeout=DATA_TIMEOUT)
+                    d = _json_dict(body) if 200 <= status < 300 else None
             except (OSError, http.client.HTTPException, ValueError) as e:
                 errors.append(f'{type(e).__name__}: {e}' if str(e) else type(e).__name__)
                 continue
             if isinstance(d, dict):
+                if self.data_endpoint is None:
+                    self.data_endpoint = 'app'
                 break
             errors.append(f'HTTP {status} from {url}')
         else:

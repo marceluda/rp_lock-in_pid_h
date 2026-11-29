@@ -83,9 +83,9 @@ $(FPGA_BIN): red_pitaya.bit
 
 
 
-target/$(APP): red_pitaya.bit $(FPGA_BIN) $(CONTROLLERHF) c_tools index.html
+target/$(APP): red_pitaya.bit $(FPGA_BIN) $(CONTROLLERHF) c_tools index.html lua/data.lua nginx.conf
 	mkdir -p target/$(APP)
-	cp -r $(CONTROLLERHF) c nginx.conf fpga.conf fpga.sh $(FPGA_BIN) info css js py red_pitaya.bit index.html target/$(APP)
+	cp -r $(CONTROLLERHF) c lua nginx.conf fpga.conf fpga.sh $(FPGA_BIN) info css js py red_pitaya.bit index.html target/$(APP)
 	rm target/$(APP)/info/icon_*.png
 	chmod 755 target/$(APP)/fpga.sh  # 2.0 runs it with system(): needs the exec bit (it is 644 in git)
 	cp -r upload_app.sh target/
@@ -155,7 +155,7 @@ upload_bit: check_rpip red_pitaya.bit $(FPGA_BIN)
 # The whole App
 upload: check_rpip target/$(APP)
 	ssh $(RPIP) $(RPOPTS) "$(RP_RW) ; rm -rf $(RP_DIR) ; mkdir -p $(RP_DIR)"
-	cd target/$(APP) ; scp  $(RPSCP) -r controllerhf.so css js py c nginx.conf fpga.conf fpga.sh $(FPGA_BIN) index.html info red_pitaya.bit  root@$(RPIP):$(RP_DIR)/
+	cd target/$(APP) ; scp  $(RPSCP) -r controllerhf.so css js py c lua nginx.conf fpga.conf fpga.sh $(FPGA_BIN) index.html info red_pitaya.bit  root@$(RPIP):$(RP_DIR)/
 	ssh $(RPIP) $(RPOPTS) "chmod 755 $(RP_DIR)/fpga.sh"
 
 # Web interface only: index.html (with the version of the target), css and js

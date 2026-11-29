@@ -70,6 +70,52 @@ Every version below was tested on a board (RP OS 2.04-35) with the LOCK MODE pro
 simulated by `dummy_simulator` on a second board. Lock metrics were identical in all of them: lock in
 < 50 ms, IN1 at 1.01-1.03 x the peak, error std ~7-8 mV.
 
+## v2.3.34 - 2026-11-29 - POST <App>/data: the fd leak of POST /data in nginx fixed (Lua endpoint; C controller + web page + nginx.conf + control_finn.py, FPGA unchanged)
+
+Every `POST /data` (the params sent by the page, its probe of the loaded App, `scope_stop()` / `scope_mode()` /
+`scope_auto()` of `control_finn.py`) left its connection open in the nginx worker of the board until the worker died
+(1 fd per POST, also on OS 2.07; `reportes/nginx_close_wait.md`, `nginx_close_wait_faseB.md`, Apps folder). The
+`rp_module` of the Ecosystem never finalizes those requests. Fix: variant **L** of `reportes/portar_fix_nginx_masters.md`,
+the Lua endpoint of `lock_in+pid_harmonic` 3.0.0 (`rp_lock-in_pid_h_JS`, devJS) **without** its websocket transport.
+GET /data (polling) does not leak and is unchanged; the App keeps running when the tab is closed, as in 2.3.x.
+
+- ADDED `location = /lock_in+pid_harmonic/data` in `nginx.conf` -> `lua/data.lua` (LuaJIT FFI, in the nginx worker):
+  reads the body with `ngx.req.read_body()` (the request is finalized: no fd left), gets the controllerhf.so loaded
+  by the rp_module with `dlopen(RTLD_NOW | RTLD_NOLOAD)` (never a second copy) and calls `rp_lua_data()`. Same JSON in
+  and out as POST /data; with another App loaded it answers status ERROR and that App's id ('' if none), as the probe
+  needs; a body that is not JSON gets status ERROR (the rp_module did not answer at all).
+- ADDED App-generic sources, **common to the lock-in Apps** (header `lockin-transport-common v1`, canonical copy in this
+  repo): `src/lua_data.c` (`rp_lua_data()`, its **frozen FFI signature** `const char *rp_lua_data(const char *body, int
+  len)` / typedef `lpjs_rp_lua_data_fn`, documented in its header), `src/lua_json.c` / `lua_json.h` (number printing as
+  cJSON and the params parser, from `ws_shim.c` of 3.0.0, symbols hidden), `lua/data.lua` (App id taken from the URI),
+  and the `[LUA DATA]` block of `index.html`. App id of the C answers: `-DLUA_DATA_APP_ID` = the App folder
+  (`src/Makefile`). `resources/sync_transport.sh` compares (md5) or copies (`--apply`) them into the other lock-in
+  repos and lists the App-specific parts still missing (nginx.conf location, Makefiles, calls in the page).
+  On the board every App ships its own copy: nothing is shared between Apps at runtime.
+- CHANGED page: `probeApp()` and `postParamsChunks()` POST through `appDataPost()` ([LUA DATA]) to `<App>/data`; if it
+  answers **404/405** (App installed and nginx not restarted, or the page on an older install) the same body goes to
+  `/data` as before and the next POSTs too, until the next `probeApp()` (page load, Retry, Restart). Timeouts and other
+  errors are not a fallback (the retry of a timed-out chunk, without `xmin` / `xmax`, goes to `<App>/data` as before).
+  Timeout of the probe 6 s (`app_data_probe_timeout`; the first Lua request after an nginx restart took ~3.5 s). Force X,
+  claim / cautious mode, chunks of 600 B, deferred sends: unchanged.
+- CHANGED `control_finn.py` (http_version): `_data_url()` / `_data_post()` of 3.0.0: `<App URL>/data`, `/data` from the
+  first 404/405 (or non JSON) answer on (`rp.osc.data_endpoint` 'app' / 'root'); "Application not loaded" is not a
+  fallback. Nothing else changes (CRLF kept). Old `control_finn.py` <-> new App: works through `/data` (leaks as before).
+- More than `PARAMS_NUM` params in one body: status ERROR "Too many parameters", nothing applied (`rp_set_params()`
+  refused them all with POST /data too).
+- Packaging: `lua/` in `target/`, `make upload` and `upload_app.sh`. **After installing, restart nginx**
+  (`systemctl restart redpitaya_nginx`) so that it reads the new location; until then the page and the script use
+  `/data` (and leak) but work.
+- Tests: `test/lua_data_test.py` (34 checks, host build of `lua_data.c` + `lua_json.c` + `test/lua_api_mock.c` reached
+  with ctypes as `data.lua` does: RTLD_NOLOAD, answers, broken bodies, a 6 kB Config load in one body, `control_finn.py`
+  against a local server (0 POST /data, 404/405 fallback, old client), static checks of `data.lua` / `nginx.conf`,
+  exports, frozen contract); `test/lua_data_page_sim.js` (26 checks: the real `[LUA DATA]`, `probeApp()`,
+  `postParamsChunks()` against an nginx model; the page of 2.3.33 fails 22). The harnesses of `lock_capture_ui_sim`,
+  `lock_ctrl_ui_sim`, `osc_presets_sim`, `config_load_window_sim` load the `[LUA DATA]` block (still work with older
+  pages); `auto_set_c_sim/run.sh` defines `LUA_DATA_APP_ID`. All the other tests unchanged and passing.
+- `controllerhf.so` rebuilt; FPGA unchanged. Package `lock_in+pid_harmonic-2.3.34-77-devbuild`. Not tested on a board
+  (guide: `reportes/lock-in_pid_h/2026-11-27_v2334_guia_prueba_fugas.md`, Apps folder).
+
 ## v2.3.33 - 2026-11-26 - Calibration of the EEPROM in the universal format (5 / 6, Gen2), ADC offset subtracted, calibration in the display (Raw Mode off), Raw Mode = plain integers (port of lock_in+pid 2.2.17; C controller + web page, FPGA unchanged)
 
 Port of the calibration work of `rp_lock-in_pid` **v2.2.17** (commits `55b76ab`, `32e016f`, `4563c72`, `bfb70d5`, the
