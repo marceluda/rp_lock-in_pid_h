@@ -91,8 +91,9 @@ for d in "${DIRS[@]}"; do
              "post_url), then use appDataPost() in probeApp() / postParamsChunks() (see the canonical index.html)"; rc=1
     else echo "   DIFFERS  index.html [LUA DATA] block"; rc=1; fi
     # parts of the App: checked only
-    grep -q "location = /$(printf '%s' "$APP" | sed 's/+/\\+/g')/data" "$A/nginx.conf" 2>/dev/null &&
-        grep -q "content_by_lua_file /opt/redpitaya/www/apps/$APP/lua/data.lua" "$A/nginx.conf" ||
+    # fixed strings (-F): a "\+" in a GNU grep basic regex means "one or more", so App ids with "+" never matched
+    grep -qF "location = /$APP/data {" "$A/nginx.conf" 2>/dev/null &&
+        grep -qF "content_by_lua_file /opt/redpitaya/www/apps/$APP/lua/data.lua" "$A/nginx.conf" ||
         { echo "   TODO     nginx.conf: location = /$APP/data { default_type application/json; client_max_body_size 64k;" \
                "content_by_lua_file /opt/redpitaya/www/apps/$APP/lua/data.lua; }"; rc=1; }
     grep -q "lua_data.o lua_json.o" "$A/src/Makefile" && grep -q "DLUA_DATA_APP_ID" "$A/src/Makefile" ||
